@@ -1,17 +1,22 @@
 """
-Motor de recomendaciones usando scikit-learn.
+Motor de recomendaciones híbrido.
 
-Función principal:
+Funciones principales:
     recomendar(presupuesto, tipo_uso, tipo_equipo, ubicacion) -> list[dict]
+    recomendar_catalogo(tipo_uso, tipo_equipo)               -> list[dict]
 
-Algoritmo:
-    1. Filtra equipos por presupuesto y tipo_equipo
-    2. Filtra opcionalmente por ubicación (ciudad/departamento)
-    3. Construye un texto de características por equipo
-    4. Vectoriza con TF-IDF y calcula similitud coseno vs el tipo_uso
-    5. Retorna top-10 ordenados por score de afinidad
+Algoritmo (puntuación 0-100):
+    1. Filtra equipos por presupuesto, tipo de equipo y ubicación.
+    2. Puntúa cada componente (CPU, GPU, RAM, almacenamiento) con heurísticas
+       de rendimiento y los pondera según el perfil de uso.
+    3. Calcula la similitud semántica TF-IDF + coseno entre el perfil de uso
+       y la ficha técnica del equipo.
+    4. Añade un factor de valor (cuánto aprovecha el presupuesto).
+    5. Combina todo en un score final y devuelve el desglose para que el
+       frontend pueda explicar *por qué* se recomienda cada equipo.
 """
 import logging
+import re
 from decimal import Decimal
 from typing import Literal
 
@@ -21,62 +26,263 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 logger = logging.getLogger(__name__)
 
-# ── Mapeo de tipos de uso a palabras clave ────────────────────────────────────
+# ── Perfiles de uso: palabras clave (TF-IDF) ─────────────────────────────────
 PERFILES_USO = {
     'gaming': (
-        'gaming juegos tarjeta gráfica GPU dedicada RTX GTX RX rendimiento '
-        'alto fps refresh rate pantalla 144hz procesador potente RAM 16GB 32GB '
-        'refrigeración térmica SSD rápido'
+        'gaming juegos tarjeta gráfica GPU dedicada NVIDIA GeForce RTX GTX RX rendimiento '
+        'alto fps 144hz procesador potente HX RAM 16GB 32GB SSD rápido'
     ),
     'diseño': (
-        'diseño gráfico edición video color pantalla calibrada IPS OLED '
-        'resolución alta RAM 16GB 32GB procesador rápido GPU dedicada '
-        'almacenamiento SSD creativo Adobe Photoshop Premiere'
+        'diseño gráfico edición video color pantalla OLED IPS resolución alta '
+        'RAM 16GB 32GB procesador rápido GPU dedicada RTX SSD creativo Adobe'
     ),
     'oficina': (
-        'oficina trabajo productividad Word Excel PowerPoint ligero batería '
-        'larga duración portátil empresarial administración contabilidad '
-        'económico precio bajo procesador eficiente'
+        'oficina trabajo productividad Word Excel ligero batería portátil '
+        'empresarial ThinkPad ProBook económico procesador eficiente SSD'
     ),
     'estudiante': (
-        'estudiante universidad portátil ligero económico batería buena '
-        'tareas trabajo remoto videoconferencia Zoom Teams duradero '
-        'procesador básico almacenamiento suficiente'
+        'estudiante universidad portátil ligero económico batería '
+        'videoconferencia Zoom Teams duradero SSD 8GB 16GB'
     ),
     'programacion': (
-        'programación desarrollo software IDE compilar múltiples monitores '
-        'RAM 16GB 32GB procesador rápido SSD teclas cómodas pantalla grande '
-        'Linux Ubuntu Docker virtualización'
+        'programación desarrollo software IDE compilar RAM 16GB 32GB '
+        'procesador rápido núcleos SSD pantalla grande Linux Docker virtualización'
     ),
     'multimedia': (
-        'multimedia entretenimiento streaming Netflix YouTube pantalla grande '
-        'sonido altavoces resolución full HD 4K gráficos integrados batería '
-        'cámara web micrófono'
+        'multimedia entretenimiento streaming pantalla grande OLED sonido '
+        'full HD 4K gráficos batería cámara web'
     ),
 }
 
+# ── Pesos de cada componente por perfil (suman 1.0) ──────────────────────────
+PESOS = {
+    'gaming':       {'gpu': 0.45, 'cpu': 0.25, 'ram': 0.18, 'almacenamiento': 0.12},
+    'diseño':       {'gpu': 0.30, 'cpu': 0.30, 'ram': 0.27, 'almacenamiento': 0.13},
+    'programacion': {'gpu': 0.08, 'cpu': 0.40, 'ram': 0.35, 'almacenamiento': 0.17},
+    'oficina':      {'gpu': 0.05, 'cpu': 0.40, 'ram': 0.30, 'almacenamiento': 0.25},
+    'estudiante':   {'gpu': 0.10, 'cpu': 0.35, 'ram': 0.30, 'almacenamiento': 0.25},
+    'multimedia':   {'gpu': 0.25, 'cpu': 0.30, 'ram': 0.25, 'almacenamiento': 0.20},
+}
 
-def _construir_texto_equipo(equipo) -> str:
+# Cuánto pesa el precio en el score final por perfil (el resto es hardware + TF-IDF)
+PESO_VALOR = {
+    'gaming': 0.10, 'diseño': 0.10, 'programacion': 0.12,
+    'oficina': 0.32, 'estudiante': 0.35, 'multimedia': 0.15,
+}
+PESO_TFIDF = 0.12
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Puntuación de componentes (0-100)
+# ══════════════════════════════════════════════════════════════════════════════
+def puntuar_cpu(procesador: str) -> int:
+    p = (procesador or '').lower()
+
+    apple = re.search(r'\bm([1-4])\b', p)
+    if 'apple' in p and apple:
+        return {1: 68, 2: 76, 3: 85, 4: 92}[int(apple.group(1))]
+
+    base = 50
+    if re.search(r'i9|ryzen 9|ultra 9', p):
+        base = 88
+    elif re.search(r'i7|ryzen 7|ultra 7', p):
+        base = 76
+    elif re.search(r'i5|ryzen 5|ultra 5', p):
+        base = 62
+    elif re.search(r'i3|ryzen 3', p):
+        base = 42
+
+    modelo = re.search(r'(\d{4,5})([a-z]{0,2})\b', p)
+    if modelo:
+        numero, sufijo = modelo.group(1), modelo.group(2)
+        if sufijo == 'hx' or sufijo == 'k':
+            base += 10
+        elif sufijo in ('h', 'hs'):
+            base += 5
+        elif sufijo == 'u':
+            base -= 6
+        elif sufijo in ('g', 'gt'):
+            base -= 3
+        # Generaciones Intel antiguas (4.ª–10.ª) rinden bastante menos
+        if 'intel' in p and 'ultra' not in p:
+            gen = int(numero[:2]) if len(numero) == 5 else int(numero[0])
+            if gen <= 7:
+                base -= 22
+            elif gen <= 10:
+                base -= 10
+    if 'ultra' in p and re.search(r'-1\d\dh\b', p):
+        base += 6
+    return int(max(20, min(100, base)))
+
+
+GPU_TABLA = [
+    (r'rtx\s*4090', 100), (r'rtx\s*4080', 95), (r'rtx\s*3080', 86), (r'rtx\s*4070', 88),
+    (r'rtx\s*3070', 80), (r'rtx\s*4060', 80), (r'rtx\s*4050', 72), (r'rtx\s*3060', 72),
+    (r'rtx\s*3050', 60), (r'rtx\s*2050', 48), (r'gtx\s*1660', 50), (r'gtx\s*1650', 42),
+    (r'rx\s*7[6-9]00', 82), (r'rx\s*6[6-9]00', 72),
+    (r'm4.*gpu', 66), (r'm3.*gpu', 58), (r'm2.*gpu', 50), (r'm1.*gpu', 42),
+    (r'arc', 38), (r'iris xe', 28), (r'radeon.*(vega|graphics)|vega', 25),
+    (r'uhd|hd graphics', 14),
+]
+
+
+def puntuar_gpu(gpu: str) -> int:
+    g = (gpu or '').lower()
+    for patron, puntos in GPU_TABLA:
+        if re.search(patron, g):
+            return puntos
+    if any(k in g for k in ('rtx', 'geforce', 'radeon rx')):
+        return 65
+    return 18
+
+
+def puntuar_ram(ram_gb: int) -> int:
+    ram = int(ram_gb or 0)
+    if ram >= 64:
+        return 100
+    if ram >= 32:
+        return 94
+    if ram >= 24:
+        return 84
+    if ram >= 16:
+        return 72
+    if ram >= 12:
+        return 56
+    if ram >= 8:
+        return 40
+    return 22
+
+
+def puntuar_almacenamiento(texto: str) -> int:
+    t = (texto or '').lower().replace(' ', '')
+    tb = re.search(r'(\d+(?:\.\d+)?)tb', t)
+    gb = re.search(r'(\d+)gb', t)
+    capacidad = float(tb.group(1)) * 1024 if tb else float(gb.group(1)) if gb else 256
+    if capacidad >= 2048:
+        puntos = 100
+    elif capacidad >= 1024:
+        puntos = 88
+    elif capacidad >= 512:
+        puntos = 70
+    elif capacidad >= 256:
+        puntos = 48
+    else:
+        puntos = 30
+    if 'ssd' not in t and 'nvme' not in t:
+        puntos = int(puntos * 0.55)
+    return puntos
+
+
+PERFILES_ECONOMICOS = {'oficina', 'estudiante'}
+
+
+def puntuar_valor(precio: float, presupuesto: float | None, tipo_uso: str = '') -> int:
     """
-    Construye una cadena de texto con las características del equipo
-    para ser vectorizada por TF-IDF.
+    Perfiles exigentes: premia aprovechar el presupuesto (más potencia).
+    Perfiles económicos: premia ahorrar, porque pagar más rara vez aporta.
     """
+    if not presupuesto:
+        return 70
+    ratio = precio / presupuesto
+    if ratio > 1:
+        return 0
+    if tipo_uso in PERFILES_ECONOMICOS:
+        return int(100 - ratio * 65)             # 0.3 → 80, 1.0 → 35
+    if ratio >= 0.6:
+        return int(100 - (ratio - 0.6) * 60)   # 0.6 → 100, 1.0 → 76
+    return int(70 + ratio * 50)                # barato pero quizá corto
+
+
+def etiqueta_para(score: int) -> str:
+    if score >= 85:
+        return 'Coincidencia excelente'
+    if score >= 72:
+        return 'Muy recomendable'
+    if score >= 60:
+        return 'Buena opción'
+    return 'Alternativa económica'
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Motor
+# ══════════════════════════════════════════════════════════════════════════════
+def _texto_equipo(equipo) -> str:
     partes = [
-        equipo.marca,
-        equipo.modelo,
-        equipo.procesador,
-        f"{equipo.memoria_ram}GB RAM",
-        equipo.almacenamiento,
-        equipo.tarjeta_grafica or '',
-        equipo.tipo,
-        equipo.tienda,
-        equipo.ciudad,
-        equipo.departamento,
-        f"${float(equipo.precio):,.0f}",
+        equipo.marca, equipo.modelo, equipo.procesador, f'{equipo.memoria_ram}GB RAM',
+        equipo.almacenamiento, equipo.tarjeta_grafica or '', equipo.tipo,
     ]
     if equipo.tamanio_pantalla:
-        partes.append(f"{equipo.tamanio_pantalla} pulgadas")
+        partes.append(f'{equipo.tamanio_pantalla} pulgadas')
     return ' '.join(str(p) for p in partes if p)
+
+
+def _similitud_tfidf(equipos, tipo_uso: str) -> np.ndarray:
+    query = PERFILES_USO.get(tipo_uso, tipo_uso)
+    corpus = [query] + [_texto_equipo(e) for e in equipos]
+    vectorizer = TfidfVectorizer(analyzer='word', ngram_range=(1, 2), sublinear_tf=True)
+    matriz = vectorizer.fit_transform(corpus)
+    scores = cosine_similarity(matriz[0], matriz[1:]).flatten()
+    maximo = float(scores.max()) if len(scores) and scores.max() > 0 else 1.0
+    return scores / maximo
+
+
+def _enlace(equipo) -> str:
+    enlace = equipo.enlace_compra or ''
+    if enlace.startswith('http') and 'MPE-' not in enlace:
+        return enlace
+    marca = '' if equipo.marca.lower() in equipo.modelo.lower() or 'custom' in equipo.marca.lower() else equipo.marca
+    slug = re.sub(r'[^a-z0-9]+', '-', f'{marca} {equipo.modelo}'.strip().lower()).strip('-')
+    return f'https://listado.mercadolibre.com.pe/{slug}'
+
+
+def _puntuar(equipos, tipo_uso: str, presupuesto: float | None) -> list[dict]:
+    pesos = PESOS.get(tipo_uso, PESOS['oficina'])
+    peso_valor = PESO_VALOR.get(tipo_uso, 0.15)
+    peso_hw = 1 - peso_valor - PESO_TFIDF
+    similitudes = _similitud_tfidf(equipos, tipo_uso)
+
+    resultados = []
+    for equipo, sim in zip(equipos, similitudes):
+        precio = float(equipo.precio)
+        desglose = {
+            'cpu': puntuar_cpu(equipo.procesador),
+            'gpu': puntuar_gpu(equipo.tarjeta_grafica),
+            'ram': puntuar_ram(equipo.memoria_ram),
+            'almacenamiento': puntuar_almacenamiento(equipo.almacenamiento),
+        }
+        hardware = sum(desglose[k] * w for k, w in pesos.items())
+        valor = puntuar_valor(precio, presupuesto, tipo_uso)
+        afinidad = float(sim) * 100
+        score = int(round(hardware * peso_hw + afinidad * PESO_TFIDF + valor * peso_valor))
+        score = max(0, min(99, score))
+
+        resultados.append({
+            'id': equipo.id,
+            'tipo': equipo.tipo,
+            'marca': equipo.marca,
+            'modelo': equipo.modelo,
+            'procesador': equipo.procesador,
+            'memoria_ram': equipo.memoria_ram,
+            'almacenamiento': equipo.almacenamiento,
+            'tarjeta_grafica': equipo.tarjeta_grafica,
+            'tamanio_pantalla': equipo.tamanio_pantalla,
+            'precio': precio,
+            'moneda': 'PEN',
+            'tienda': equipo.tienda,
+            'enlace_compra': _enlace(equipo),
+            'imagen_url': equipo.imagen_url or None,
+            'ciudad': equipo.ciudad,
+            'departamento': equipo.departamento,
+            'score_afinidad': round(float(sim), 4),
+            'porcentaje_beneficio': score,
+            'etiqueta_beneficio': etiqueta_para(score),
+            'desglose': {**desglose, 'valor': valor, 'afinidad': int(round(afinidad))},
+            'ahorro': round(max(0.0, (presupuesto or 0) - precio), 2) if presupuesto else 0,
+            'explicacion': None,
+        })
+
+    resultados.sort(key=lambda r: (r['porcentaje_beneficio'], -r['precio']), reverse=True)
+    return resultados
 
 
 def recomendar(
@@ -84,263 +290,41 @@ def recomendar(
     tipo_uso: str,
     tipo_equipo: Literal['laptop', 'pc_escritorio', 'ambos'] = 'ambos',
     ubicacion: dict | None = None,
-    top_n: int = 10,
+    top_n: int = 12,
 ) -> list[dict]:
-    """
-    Recomienda equipos basándose en presupuesto, tipo de uso y ubicación.
-
-    Args:
-        presupuesto: Precio máximo en COP.
-        tipo_uso: Perfil de uso ('gaming', 'diseño', 'oficina', 'estudiante',
-                                  'programacion', 'multimedia').
-        tipo_equipo: 'laptop', 'pc_escritorio' o 'ambos'.
-        ubicacion: dict con claves opcionales 'ciudad' y 'departamento'.
-        top_n: Número máximo de resultados a retornar.
-
-    Returns:
-        Lista de dicts con datos del equipo + campo 'score' de afinidad.
-    """
-    # Importación diferida para evitar problemas de importación circular en Django
+    """Recomienda equipos dentro del presupuesto (en soles, PEN)."""
     from equipos.models import Equipo
 
-    # ── 1. Filtrar por presupuesto ────────────────────────────────────────────
     qs = Equipo.objects.filter(precio__lte=Decimal(str(presupuesto)))
-
-    # ── 2. Filtrar por tipo de equipo ─────────────────────────────────────────
     if tipo_equipo != 'ambos':
         qs = qs.filter(tipo=tipo_equipo)
-
-    # ── 3. Filtrar opcionalmente por ubicación ────────────────────────────────
     if ubicacion:
-        ciudad = ubicacion.get('ciudad', '').strip()
-        departamento = ubicacion.get('departamento', '').strip()
+        ciudad = (ubicacion.get('ciudad') or '').strip()
+        departamento = (ubicacion.get('departamento') or '').strip()
         if ciudad:
             qs = qs.filter(ciudad__icontains=ciudad)
         elif departamento:
             qs = qs.filter(departamento__icontains=departamento)
 
     equipos = list(qs)
-
     if not equipos:
-        logger.warning(
-            "No se encontraron equipos con presupuesto=%.0f, tipo=%s, ubicacion=%s",
-            presupuesto, tipo_equipo, ubicacion,
-        )
+        logger.info('Sin equipos para presupuesto=%.0f tipo=%s', presupuesto, tipo_equipo)
         return []
-
-    # ── 4. Vectorizar y calcular similitud coseno ─────────────────────────────
-    query = PERFILES_USO.get(tipo_uso, tipo_uso)
-    textos_equipos = [_construir_texto_equipo(e) for e in equipos]
-
-    # Corpus: primero el query de uso, luego los equipos
-    corpus = [query] + textos_equipos
-
-    vectorizer = TfidfVectorizer(
-        analyzer='word',
-        ngram_range=(1, 2),
-        min_df=1,
-        sublinear_tf=True,
-    )
-    tfidf_matrix = vectorizer.fit_transform(corpus)
-
-    # Similitud del query (índice 0) vs cada equipo (índice 1..N)
-    query_vec = tfidf_matrix[0]
-    equipos_matrix = tfidf_matrix[1:]
-    scores = cosine_similarity(query_vec, equipos_matrix).flatten()
-
-    # ── 5. Ordenar y retornar top-N ───────────────────────────────────────────
-    indices_ordenados = np.argsort(scores)[::-1][:top_n]
-    max_score = float(np.max(scores)) if len(scores) > 0 and float(np.max(scores)) > 0 else 1.0
-
-    import re
-    resultados = []
-    for idx in indices_ordenados:
-        equipo = equipos[idx]
-        score = float(scores[idx])
-        precio_val = float(equipo.precio)
-        ahorro = max(0.0, float(presupuesto) - precio_val)
-
-        # ── Cálculo de Beneficio (0 - 100%) ──────────────────────────────
-        # 1. Afinidad técnica relativa (hasta 55 pts)
-        afinidad_rel = (score / max_score) if max_score > 0 else 0.5
-        pts_tecnicos = afinidad_rel * 55.0
-
-        # 2. Eficiencia y ahorro de presupuesto (hasta 35 pts)
-        ratio = precio_val / float(presupuesto) if presupuesto > 0 else 1.0
-        if 0.50 <= ratio <= 0.96:
-            pts_presupuesto = 35.0
-        elif ratio < 0.50:
-            pts_presupuesto = 31.0
-        else:
-            pts_presupuesto = 26.0
-
-        # 3. Calidad de componentes (hasta 10 pts)
-        pts_hardware = 0.0
-        if equipo.memoria_ram >= 16:
-            pts_hardware += 4.0
-        elif equipo.memoria_ram >= 8:
-            pts_hardware += 2.0
-
-        alm = (equipo.almacenamiento or '').lower()
-        if 'ssd' in alm or 'nvme' in alm:
-            pts_hardware += 3.0
-
-        gpu = (equipo.tarjeta_grafica or '').lower()
-        if any(g in gpu for g in ['rtx', 'gtx', 'radeon', 'geforce', 'rx ']):
-            pts_hardware += 3.0
-        else:
-            pts_hardware += 1.0
-
-        total_beneficio = int(round(pts_tecnicos + pts_presupuesto + pts_hardware))
-        total_beneficio = max(60, min(98, total_beneficio))
-
-        if total_beneficio >= 92:
-            etiqueta_beneficio = "Excelente opción · Máximo beneficio"
-        elif total_beneficio >= 82:
-            etiqueta_beneficio = "Muy beneficioso · Gran balance"
-        else:
-            etiqueta_beneficio = "Buena alternativa · Precio accesible"
-
-        # Asegurar enlace directo y activo a Mercado Libre Perú
-        enlace = equipo.enlace_compra or ''
-        if not enlace or 'MPE-' in enlace or 'articulo.mercadolibre' in enlace:
-            clean_marca = '' if equipo.marca.lower() in equipo.modelo.lower() or 'custom' in equipo.marca.lower() else equipo.marca
-            name = f"{clean_marca} {equipo.modelo}".strip()
-            slug = re.sub(r'[^a-zA-Z0-9]+', '-', name.lower()).strip('-')
-            enlace = f"https://listado.mercadolibre.com.pe/{slug}"
-
-        resultados.append({
-            'id': equipo.id,
-            'tipo': equipo.tipo,
-            'marca': equipo.marca,
-            'modelo': equipo.modelo,
-            'procesador': equipo.procesador,
-            'memoria_ram': equipo.memoria_ram,
-            'almacenamiento': equipo.almacenamiento,
-            'tarjeta_grafica': equipo.tarjeta_grafica,
-            'tamanio_pantalla': equipo.tamanio_pantalla,
-            'precio': precio_val,
-            'tienda': equipo.tienda,
-            'enlace_compra': equipo.enlace_compra or enlace,
-            'imagen_url': equipo.imagen_url or None,
-            'ciudad': equipo.ciudad,
-            'departamento': equipo.departamento,
-            'score_afinidad': round(score, 4),
-            'porcentaje_beneficio': total_beneficio,
-            'etiqueta_beneficio': etiqueta_beneficio,
-            'ahorro': round(ahorro, 2),
-            'explicacion': None,
-        })
-
-    return resultados
+    return _puntuar(equipos, tipo_uso, presupuesto)[:top_n]
 
 
 def recomendar_catalogo(
     tipo_uso: str,
     tipo_equipo: Literal['laptop', 'pc_escritorio', 'ambos'] = 'ambos',
-    top_n: int = 30,
+    top_n: int = 60,
 ) -> list[dict]:
-    """
-    Retorna todos los equipos del catálogo ordenados por score de afinidad,
-    sin filtro de presupuesto. Útil para exploración y comparación completa.
-
-    Args:
-        tipo_uso: Perfil de uso ('gaming', 'diseño', etc.)
-        tipo_equipo: 'laptop', 'pc_escritorio' o 'ambos'.
-        top_n: Número máximo de resultados.
-
-    Returns:
-        Lista de dicts con datos del equipo + campos de beneficio y score.
-    """
-    import re
+    """Todo el catálogo ordenado por afinidad, sin filtro de presupuesto."""
     from equipos.models import Equipo
 
     qs = Equipo.objects.all()
     if tipo_equipo != 'ambos':
         qs = qs.filter(tipo=tipo_equipo)
-
     equipos = list(qs)
     if not equipos:
         return []
-
-    query = PERFILES_USO.get(tipo_uso, tipo_uso)
-    textos_equipos = [_construir_texto_equipo(e) for e in equipos]
-    corpus = [query] + textos_equipos
-
-    vectorizer = TfidfVectorizer(
-        analyzer='word',
-        ngram_range=(1, 2),
-        min_df=1,
-        sublinear_tf=True,
-    )
-    tfidf_matrix = vectorizer.fit_transform(corpus)
-    query_vec = tfidf_matrix[0]
-    equipos_matrix = tfidf_matrix[1:]
-    scores = cosine_similarity(query_vec, equipos_matrix).flatten()
-
-    indices_ordenados = np.argsort(scores)[::-1][:top_n]
-    max_score = float(np.max(scores)) if len(scores) > 0 and float(np.max(scores)) > 0 else 1.0
-
-    resultados = []
-    for idx in indices_ordenados:
-        equipo = equipos[idx]
-        score = float(scores[idx])
-
-        # Beneficio sin presupuesto — basado en afinidad + hardware
-        afinidad_rel = (score / max_score) if max_score > 0 else 0.5
-        pts_tecnicos = afinidad_rel * 65.0
-        pts_hardware = 0.0
-        if equipo.memoria_ram >= 16:
-            pts_hardware += 5.0
-        elif equipo.memoria_ram >= 8:
-            pts_hardware += 2.5
-        alm = (equipo.almacenamiento or '').lower()
-        if 'ssd' in alm or 'nvme' in alm:
-            pts_hardware += 4.0
-        gpu = (equipo.tarjeta_grafica or '').lower()
-        if any(g in gpu for g in ['rtx', 'gtx', 'radeon', 'geforce', 'rx ']):
-            pts_hardware += 5.0
-        else:
-            pts_hardware += 1.5
-
-        total_beneficio = int(round(pts_tecnicos + pts_hardware))
-        total_beneficio = max(60, min(98, total_beneficio))
-
-        if total_beneficio >= 92:
-            etiqueta_beneficio = "Excelente opción · Máximo beneficio"
-        elif total_beneficio >= 82:
-            etiqueta_beneficio = "Muy beneficioso · Gran balance"
-        else:
-            etiqueta_beneficio = "Buena alternativa · Precio accesible"
-
-        enlace = equipo.enlace_compra or ''
-        if not enlace or 'MPE-' in enlace or 'articulo.mercadolibre' in enlace:
-            clean_marca = '' if equipo.marca.lower() in equipo.modelo.lower() or 'custom' in equipo.marca.lower() else equipo.marca
-            name = f"{clean_marca} {equipo.modelo}".strip()
-            slug = re.sub(r'[^a-zA-Z0-9]+', '-', name.lower()).strip('-')
-            enlace = f"https://listado.mercadolibre.com.pe/{slug}"
-
-        resultados.append({
-            'id': equipo.id,
-            'tipo': equipo.tipo,
-            'marca': equipo.marca,
-            'modelo': equipo.modelo,
-            'procesador': equipo.procesador,
-            'memoria_ram': equipo.memoria_ram,
-            'almacenamiento': equipo.almacenamiento,
-            'tarjeta_grafica': equipo.tarjeta_grafica,
-            'tamanio_pantalla': equipo.tamanio_pantalla,
-            'precio': float(equipo.precio),
-            'tienda': equipo.tienda,
-            'enlace_compra': equipo.enlace_compra or enlace,
-            'imagen_url': equipo.imagen_url or None,
-            'ciudad': equipo.ciudad,
-            'departamento': equipo.departamento,
-            'score_afinidad': round(score, 4),
-            'porcentaje_beneficio': total_beneficio,
-            'etiqueta_beneficio': etiqueta_beneficio,
-            'ahorro': 0,
-            'explicacion': None,
-        })
-
-    return resultados
+    return _puntuar(equipos, tipo_uso, None)[:top_n]

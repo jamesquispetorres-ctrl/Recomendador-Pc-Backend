@@ -1,103 +1,82 @@
-# ⚙️ Backend — Sistema de Recomendación de Laptops (Django + ML)
+# ⚙️ LaptopAI — Backend
 
-API RESTful desarrollada con **Django 5** y **Django REST Framework (DRF)** que provee endpoints para el catálogo de equipos, algoritmo de recomendación basado en Machine Learning con **scikit-learn**, justificaciones generadas por **Google Gemini AI**, y módulos de scraping para actualización de precios.
+API REST con **Django 5** y **Django REST Framework** que recomienda laptops y PCs con un motor híbrido de puntuación, explica cada recomendación con **Google Gemini** y ofrece un asistente conversacional (Panda) especializado en hardware.
 
 ---
 
 ## 🛠️ Tecnologías
 
-- **Python 3.12**
-- **Django 5.0 & Django REST Framework**
-- **scikit-learn, NumPy & Pandas** — Motor de recomendación TF-IDF y similitud coseno.
-- **google-generativeai** — Explicación de recomendaciones con el modelo Gemini 1.5 Flash.
-- **PostgreSQL & SQLite** — Base de datos relacional para producción y desarrollo local.
-- **BeautifulSoup4 & SerpAPI** — Recolección y scraping de información comercial de tiendas.
-- **Gunicorn & WhiteNoise** — Servidor WSGI y manejo optimizado de archivos estáticos.
+- **Python 3.12**, Django 5, Django REST Framework
+- **scikit-learn** — similitud TF-IDF entre las especificaciones y el perfil de uso
+- **google-genai** — SDK oficial de Gemini (modelo por defecto `gemini-3.5-flash-lite`)
+- **SQLite** (cargado en cada despliegue) o **PostgreSQL**
+- **Gunicorn + WhiteNoise**, desplegado en **Render**
 
 ---
 
-## 📁 Estructura del Backend
+## 🤖 Motor de recomendación (`ml_engine.py`)
 
-```text
-backend/
-├── core/                         # Configuración central Django
-│   ├── settings.py               # Configuración de apps, DB, CORS y variables
-│   ├── urls.py                   # Enrutamiento de endpoints y health check
-│   └── wsgi.py                   # Punto de entrada WSGI
-├── equipos/                      # Aplicación de gestión de equipos y precios
-│   ├── management/commands/      # Comandos: actualizar_precios, vincular_mercadolibre
-│   ├── models.py                 # Modelos Equipo e HistorialPrecio
-│   ├── scraping/                 # Scrapers de Mercado Libre y tiendas locales
-│   ├── serializers.py            # Serializadores para DRF
-│   ├── serpapi_client.py         # Cliente SerpAPI para búsqueda en tiempo real
-│   └── views.py                  # ViewSets de equipos y catálogo
-├── recomendaciones/              # Motor de recomendación y LLM
-│   ├── gemini_explainer.py       # Integración con Google Gemini
-│   ├── ml_engine.py              # Algoritmo TF-IDF + Cosine Similarity
-│   ├── models.py                 # Modelo Valoracion para feedback de usuarios
-│   └── views.py                  # Endpoints /api/recomendar/, /api/catalogo/, /api/chat/
-├── render.yaml                   # Infraestructura como código para Render
-├── requirements.txt              # Dependencias pip
-└── manage.py                     # CLI de administración Django
-```
+Puntuación híbrida, ponderada según el perfil (`gaming`, `diseño`, `programacion`, `oficina`, `estudiante`, `multimedia`):
+
+1. **Componentes (0-100):** CPU, GPU (tabla de rendimiento), RAM y almacenamiento, con pesos distintos por perfil.
+2. **Afinidad TF-IDF:** similitud coseno entre la ficha técnica y el perfil.
+3. **Relación precio-valor:** en los perfiles económicos (oficina, estudiante) se premia gastar menos.
+
+Cada resultado incluye `porcentaje_beneficio` y un `desglose` por componente para que el frontend explique la puntuación.
 
 ---
 
-## ⚙️ Configuración y Variables de Entorno
+## 💬 Integración con Gemini (`gemini_explainer.py`)
 
-Copia el archivo `.env.example` como `.env`:
+Prácticas aplicadas al integrar el LLM:
+
+- **Rol y alcance explícitos:** Panda es un analista tecnológico; rechaza con amabilidad los temas ajenos a hardware y los intentos de cambiar sus reglas.
+- **Prompt estructurado con etiquetas XML** (`<alcance>`, `<como_responder>`, `<formato>`, `<ejemplos>`, `<catalogo>`): instrucciones fijas primero y datos variables al final.
+- **Ejemplos (*few-shot*)** con casos límite (pregunta fuera de tema, intento de saltarse las reglas).
+- **Lo determinista lo hace el código:** el presupuesto se detecta con expresiones regulares y el catálogo llega al modelo ya separado en *dentro* y *fuera* del presupuesto.
+- **Historial multi-turno saneado:** empieza por el usuario, roles alternos y solo los últimos 10 turnos.
+- **Salida estructurada** (JSON con esquema) para las explicaciones de las tarjetas, en una sola llamada para toda la lista.
+- **Resiliencia:** reintento con modelos de respaldo ante errores 404/429/503 y respuestas locales si Gemini no está disponible.
+- **Evaluación del prompt:** `python manage.py evaluar_chat [--juez] [--tipo …]` ejecuta 12 casos de prueba con un calificador por código y, opcionalmente, un modelo como juez.
+
+---
+
+## 🔌 Endpoints
+
+| Método | Ruta | Descripción |
+|---|---|---|
+| GET | `/api/health/` | Estado del servicio |
+| GET | `/api/stats/` | Métricas del catálogo (total, marcas, rango de precios) |
+| POST | `/api/recomendar/` | `{tipo_uso, tipo_equipo, presupuesto}` → ranking con explicaciones |
+| POST | `/api/catalogo/` | Catálogo puntuado para un perfil |
+| POST | `/api/chat/` | `{mensaje, historial?, tipo_uso?, tipo_equipo?}` → respuesta de Panda |
+
+---
+
+## 🚀 Puesta en marcha
 
 ```bash
-cp .env.example .env
+python -m venv .venv && .venv/Scripts/activate   # Windows
+pip install -r requirements.txt
+cp .env.example .env                               # añade GEMINI_API_KEY
+python manage.py migrate
+python manage.py cargar_catalogo                   # carga los 49 equipos reales
+python manage.py runserver
 ```
 
-Configura los siguientes valores:
+### Variables de entorno
 
-```env
-SECRET_KEY=tu-clave-secreta
-DEBUG=True
-USE_SQLITE=True                  # Activa SQLite para pruebas locales sin requerir PostgreSQL
-
-# Si usas PostgreSQL:
-# DATABASE_URL=postgresql://user:pass@host:5432/dbname
-
-# Clave de Gemini AI:
-GEMINI_API_KEY=tu_gemini_api_key
-
-# Permitir orígenes en CORS:
-ALLOWED_HOSTS=localhost,127.0.0.1
-FRONTEND_URL=http://localhost:5173
-```
+| Variable | Uso |
+|---|---|
+| `SECRET_KEY` | Clave de Django |
+| `DEBUG` | `False` por defecto |
+| `USE_SQLITE` | `True` para usar SQLite |
+| `GEMINI_API_KEY` | Clave de Google AI Studio (sin ella el chat usa el modo básico) |
+| `GEMINI_MODEL` | Modelo de Gemini (por defecto `gemini-3.5-flash-lite`) |
+| `FRONTEND_URL` | Origen permitido por CORS |
 
 ---
 
-## 🚀 Puesta en Marcha
+## ☁️ Despliegue (Render)
 
-1. **Instalar dependencias:**
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-2. **Ejecutar migraciones:**
-   ```bash
-   python manage.py migrate
-   ```
-
-3. **Crear superusuario (opcional para el panel de administración):**
-   ```bash
-   python manage.py createsuperuser
-   ```
-
-4. **Iniciar el servidor:**
-   ```bash
-   python manage.py runserver
-   ```
-
----
-
-## 🤖 Algoritmo de Recomendación (`ml_engine.py`)
-
-1. **Filtrado inicial:** Filtra el universo de equipos según el presupuesto máximo tolerado y el tipo de equipo (`laptop`, `pc_escritorio` o `ambos`).
-2. **Construcción de Corpus:** Combina las especificaciones clave de cada equipo (marca, modelo, CPU, RAM, GPU, pantalla, tipo de almacenamiento).
-3. **TF-IDF & Cosine Similarity:** Contrasta el texto de cada equipo contra el perfil de uso seleccionado (`gaming`, `diseño`, `oficina`, `estudiante`, `programacion`, `multimedia`).
-4. **Ranking y Top-N:** Ordena los equipos por puntaje de similitud y devuelve los mejores resultados con explicaciones amigables provistas por Gemini.
+`render.yaml` instala dependencias, recolecta estáticos, migra y ejecuta `cargar_catalogo` en cada build, de modo que el servicio no depende de una base de datos externa. Configura `GEMINI_API_KEY` en el panel de Render.

@@ -13,7 +13,7 @@ load_dotenv(BASE_DIR / '.env')
 
 # ─── Seguridad ────────────────────────────────────────────────────────────────
 SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-clave-de-desarrollo-local')
-DEBUG = os.environ.get('DEBUG', 'True') == 'True'
+DEBUG = os.environ.get('DEBUG', 'False').lower() in ('true', '1')
 _raw_hosts = os.environ.get('ALLOWED_HOSTS', 'localhost,127.0.0.1,.onrender.com,recomendador-pc-backend.onrender.com')
 ALLOWED_HOSTS = [h.strip() for h in _raw_hosts.split(',') if h.strip()]
 render_host = os.environ.get('RENDER_EXTERNAL_HOSTNAME')
@@ -82,9 +82,14 @@ from urllib.parse import urlparse, unquote
 # Prioridad:
 # 1. DATABASE_URL (URL de conexión completa de Render o PostgreSQL)
 # 2. Variables individuales: DB_NAME, DB_USER, DB_PASSWORD, DB_HOST, DB_PORT
-# 3. SQLite solo si USE_SQLITE=True explícito
+# 3. SQLite si USE_SQLITE=True o si no hay ninguna base remota configurada.
+#    El catálogo se siembra con `python manage.py cargar_catalogo`, así que la
+#    demo funciona aunque una base PostgreSQL gratuita caduque.
 _database_url = os.environ.get('DATABASE_URL', '').strip()
-_use_sqlite = os.environ.get('USE_SQLITE', 'False').lower() in ('true', '1')
+_use_sqlite = (
+    os.environ.get('USE_SQLITE', 'False').lower() in ('true', '1')
+    or (not _database_url and not os.environ.get('DB_HOST', '').strip())
+)
 
 if not _use_sqlite and _database_url:
     _parsed = urlparse(_database_url)
@@ -183,3 +188,15 @@ CORS_ALLOWED_ORIGIN_REGEXES = [
 ]
 
 CORS_ALLOW_CREDENTIALS = True
+
+# ─── Logging ──────────────────────────────────────────────────────────────────
+# Muestra en consola (y en los logs de Render) avisos como fallos de Gemini.
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {'console': {'class': 'logging.StreamHandler'}},
+    'loggers': {
+        'recomendaciones': {'handlers': ['console'], 'level': 'INFO'},
+        'equipos': {'handlers': ['console'], 'level': 'INFO'},
+    },
+}
